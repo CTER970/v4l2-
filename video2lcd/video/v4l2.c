@@ -34,6 +34,7 @@ static int isSupportThisFormat(int iPixelFormat)
 
 static unsigned int V4l2GetEffectiveCaps(const struct v4l2_capability *cap)
 {
+    /* 新版 V4L2 可能把真实设备能力放在 device_caps 中，优先使用它可避免被总线能力误导。 */
     if (cap->capabilities & V4L2_CAP_DEVICE_CAPS)
         return cap->device_caps;
 
@@ -63,7 +64,7 @@ static int V4l2InitDevice(char *strDevName, PT_VideoDevice ptVideoDevice)
     int iReqPixelFormat = ptVideoDevice->iPixelFormat;
     unsigned int iEffectiveCaps;
 
-
+    /* ptVideoDevice 在进入本函数前可能已经带有用户指定的 width/height/pixfmt。 */
     iFd = open(strDevName, O_RDWR);
     if (iFd < 0)
     {
@@ -105,10 +106,12 @@ static int V4l2InitDevice(char *strDevName, PT_VideoDevice ptVideoDevice)
 
     if (iReqPixelFormat != 0)
     {
-    ptVideoDevice->iPixelFormat = iReqPixelFormat;
+        /* 用户显式指定 FourCC 时先信任用户，后续 S_FMT 会让驱动确认或拒绝。 */
+        ptVideoDevice->iPixelFormat = iReqPixelFormat;
     }
     else
     {
+        /* 未指定格式时按项目偏好选择：优先 MJPEG，其次 YUYV，再尝试 RGB565。 */
         for (i = 0; i < sizeof(g_aiSupportedFormats)/sizeof(g_aiSupportedFormats[0]); i++)
 	{
 		memset(&tFmtDesc, 0, sizeof(tFmtDesc));
@@ -146,25 +149,26 @@ static int V4l2InitDevice(char *strDevName, PT_VideoDevice ptVideoDevice)
     tV4l2Fmt.fmt.pix.pixelformat = ptVideoDevice->iPixelFormat;
 
 
-if (iReqWidth > 0)
-{
-    tV4l2Fmt.fmt.pix.width = iReqWidth;
-}
-else
-{
-    tV4l2Fmt.fmt.pix.width = iLcdWidth;
-}
+    if (iReqWidth > 0)
+    {
+        tV4l2Fmt.fmt.pix.width = iReqWidth;
+    }
+    else
+    {
+        tV4l2Fmt.fmt.pix.width = iLcdWidth;
+    }
 
-if (iReqHeight > 0)
-{
-    tV4l2Fmt.fmt.pix.height = iReqHeight;
-}
-else
-{
-    tV4l2Fmt.fmt.pix.height = iLcdHeigt;
-}
+    if (iReqHeight > 0)
+    {
+        tV4l2Fmt.fmt.pix.height = iReqHeight;
+    }
+    else
+    {
+        tV4l2Fmt.fmt.pix.height = iLcdHeigt;
+    }
 
-tV4l2Fmt.fmt.pix.field = V4L2_FIELD_ANY;
+    /* 让驱动自行选择 progressive/interlaced 等 field 细节，提升不同摄像头兼容性。 */
+    tV4l2Fmt.fmt.pix.field = V4L2_FIELD_ANY;
 
 
     /* 某些摄像头不支持某些分辨率,驱动会调整参数并返回给应用程序 */
@@ -179,10 +183,10 @@ tV4l2Fmt.fmt.pix.field = V4L2_FIELD_ANY;
     ptVideoDevice->iHeight = tV4l2Fmt.fmt.pix.height;
     ptVideoDevice->iPixelFormat = tV4l2Fmt.fmt.pix.pixelformat;
 
-DBG_PRINTF("actual video format: width=%d, height=%d, pixfmt=0x%08x\n",
-           ptVideoDevice->iWidth,
-           ptVideoDevice->iHeight,
-           ptVideoDevice->iPixelFormat);
+    DBG_PRINTF("actual video format: width=%d, height=%d, pixfmt=0x%08x\n",
+               ptVideoDevice->iWidth,
+               ptVideoDevice->iHeight,
+               ptVideoDevice->iPixelFormat);
 
     /* buffer 生命周期第 1 步: REQBUFS
      * 向驱动申请一组 MMAP 类型的采集 buffer。
@@ -303,6 +307,7 @@ static int V4l2GetFrameForStreaming(PT_VideoDevice ptVideoDevice, PT_VideoBuf pt
     tFds[0].fd     = ptVideoDevice->iFd;
     tFds[0].events = POLLIN;
 
+    /* 阻塞等待驱动把至少一块 buffer 放入完成队列。 */
     iRet = poll(tFds, 1, -1);
     if (iRet <= 0)
     {
@@ -336,6 +341,7 @@ static int V4l2GetFrameForStreaming(PT_VideoDevice ptVideoDevice, PT_VideoBuf pt
                                         (ptVideoDevice->iPixelFormat == V4L2_PIX_FMT_MJPEG) ? 0 :  \
                                         (ptVideoDevice->iPixelFormat == V4L2_PIX_FMT_RGB565) ? 16 :  \
                                         0;
+    /* MJPEG 是压缩流，iBpp 置 0；后续转换模块会解码并重新填充输出 bpp。 */
     ptVideoBuf->tPixelDatas.iLineBytes    = ptVideoDevice->iWidth * ptVideoBuf->tPixelDatas.iBpp / 8;
     ptVideoBuf->tPixelDatas.iTotalBytes   = tV4l2Buf.bytesused;
     ptVideoBuf->tPixelDatas.aucPixelDatas = ptVideoDevice->pucVideBuf[tV4l2Buf.index];
@@ -466,10 +472,10 @@ int V4l2Init(void)
 
 int V4l2PrintQuery(const char *dev_name)
 {
-int fd;
-struct v4l2_capability tV4l2Cap;
-int iError;    
-unsigned int iEffectiveCaps;
+    int fd;
+    struct v4l2_capability tV4l2Cap;
+    int iError;
+    unsigned int iEffectiveCaps;
 
     fd = open(dev_name, O_RDWR);
     if (fd < 0)
@@ -519,7 +525,7 @@ unsigned int iEffectiveCaps;
 	    DBG_PRINTF("%s supports read i/o\n", dev_name);
 	}
 
-struct v4l2_fmtdesc tFmtDesc;
+    struct v4l2_fmtdesc tFmtDesc;
 
 		memset(&tFmtDesc, 0, sizeof(tFmtDesc));
 		tFmtDesc.index = 0;
@@ -527,6 +533,7 @@ struct v4l2_fmtdesc tFmtDesc;
         {
 		    tFmtDesc.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 
+            /* 枚举摄像头真实支持的 FourCC，便于和命令行传入的格式对照。 */
 		    while ((iError = ioctl(fd, VIDIOC_ENUM_FMT, &tFmtDesc)) == 0)
 		    {
 			    printf("support format is 0x%08x\n",tFmtDesc.pixelformat);

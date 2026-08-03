@@ -129,6 +129,7 @@ def create_app(
             raise _error(400, "invalid_content_type", "上传文件必须为 JPEG")
 
         # 分块读取并在读取过程中限制大小，避免超大文件占用过多内存。
+        # 当前协议要求一次请求只携带一帧，读完后再交给 OpenCV 解码成 ndarray。
         chunks: list[bytes] = []
         total_bytes = 0
         while chunk := await file.read(1024 * 1024):
@@ -148,6 +149,7 @@ def create_app(
 
         image_height, image_width = image.shape[:2]
         try:
+            # Detector 接口屏蔽具体模型实现，HTTP 层只负责协议校验和响应组装。
             result = current_detector.detect(image)
         except Exception as exc:
             logger.exception("detect_failed frame_id=%s", frame_id)

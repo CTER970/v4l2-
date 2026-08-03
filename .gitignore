@@ -2,6 +2,7 @@
 .agents/
 .claude/
 .vscode/
+desktop.ini
 
 # Python/runtime artifacts
 __pycache__/
@@ -47,3 +48,4 @@ dist/
 任务1至任务4能力总结/
 *.local.json
 wifi连接
+*.docx

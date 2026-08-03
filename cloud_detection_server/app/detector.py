@@ -66,6 +66,7 @@ class YoloDetector:
             source=image,
             conf=self.confidence_threshold,
             verbose=False,
+            # 板端/Windows 调试环境默认走 CPU，避免部署时强依赖 CUDA。
             device="cpu",
         )
         inference_ms = (perf_counter() - start) * 1000.0

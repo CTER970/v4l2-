@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "display_thread.h"
 #include "thread_context.h"
@@ -9,6 +10,16 @@
 #include <disp_manager.h>
 #include <frame_queue.h>
 #include <render.h>
+
+static long long GetTimeMs(void)
+{
+    struct timeval tv;
+
+    if (gettimeofday(&tv, NULL) != 0)
+        return -1;
+
+    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
 
 static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
                           PT_VideoBuf src_buf,
@@ -37,6 +48,7 @@ static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
 
     old_total_bytes = zoom_buf->tPixelDatas.iTotalBytes;
 
+    /* 按原图宽高比缩放到 LCD 内部，避免简单拉伸导致画面变形。 */
     zoom_buf->iPixelFormat = frame_buf->iPixelFormat;
     zoom_buf->tPixelDatas.iWidth = lcd_width;
     zoom_buf->tPixelDatas.iHeight = (int)(lcd_width * ratio);
@@ -58,6 +70,7 @@ static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
     if (zoom_buf->tPixelDatas.aucPixelDatas &&
         old_total_bytes < zoom_buf->tPixelDatas.iTotalBytes)
     {
+        /* LCD 或输入尺寸变大时重新分配缓存；变小时复用旧缓存，减少 malloc/free。 */
         free(zoom_buf->tPixelDatas.aucPixelDatas);
         zoom_buf->tPixelDatas.aucPixelDatas = NULL;
     }
@@ -80,6 +93,10 @@ void *DisplayThread(void *arg)
     PT_VideoBuf cur_buf;
     T_VideoBuf convert_buf;
     T_VideoBuf zoom_buf;
+    unsigned long display_frames = 0;
+    unsigned long last_display_frames = 0;
+    long long last_stats_ms;
+    long long now_ms;
     int ret;
     int top_left_x;
     int top_left_y;
@@ -89,6 +106,7 @@ void *DisplayThread(void *arg)
 
     memset(&convert_buf, 0, sizeof(convert_buf));
     memset(&zoom_buf, 0, sizeof(zoom_buf));
+    last_stats_ms = GetTimeMs();
 
     convert_buf.iPixelFormat = ctx->frame_buf->iPixelFormat;
     convert_buf.tPixelDatas.iBpp = ctx->frame_buf->tPixelDatas.iBpp;
@@ -111,6 +129,7 @@ void *DisplayThread(void *arg)
 
         if (cur_buf->iPixelFormat != ctx->frame_buf->iPixelFormat)
         {
+            /* 摄像头格式和 framebuffer 格式不同，先转换成可直接显示的像素布局。 */
             if (!ctx->video_convert)
             {
                 DBG_PRINTF("DisplayThread: missing video converter, frame_id=%lu\n",
@@ -158,6 +177,7 @@ void *DisplayThread(void *arg)
         top_left_y =
             (ctx->frame_buf->tPixelDatas.iHeight - cur_buf->tPixelDatas.iHeight) / 2;
 
+        /* 将当前帧居中合成到 framebuffer 缓存，再一次性 flush 到真实 LCD。 */
         ret = PicMerge(top_left_x, top_left_y,
                        &cur_buf->tPixelDatas,
                        &ctx->frame_buf->tPixelDatas);
@@ -170,6 +190,18 @@ void *DisplayThread(void *arg)
         }
 
         FlushPixelDatasToDev(&ctx->frame_buf->tPixelDatas);
+        display_frames++;
+
+        now_ms = GetTimeMs();
+        if (last_stats_ms >= 0 && now_ms - last_stats_ms >= 1000)
+        {
+            DBG_PRINTF("STAT display: display_fps=%lu\n",
+                       (display_frames - last_display_frames) * 1000 /
+                           (unsigned long)(now_ms - last_stats_ms));
+            last_display_frames = display_frames;
+            last_stats_ms = now_ms;
+        }
+
         AppOwnedFrameDestroy(frame);
     }
 

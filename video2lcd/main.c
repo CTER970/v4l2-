@@ -12,6 +12,9 @@
 #include <thread_context.h>
 #include <capture_thread.h>
 #include <display_thread.h>
+#include <upload_thread.h>
+
+#define DEFAULT_DETECT_URL "http://192.168.250.1:8080/detect"
 
 typedef enum RunMode {
     /* 默认实时采集显示流程 */
@@ -210,16 +213,21 @@ int main(int argc, char **argv)
     int iPixelFormatOfDisp;
     T_VideoBuf tFrameBuf;
     T_FrameQueue display_queue;
+    T_FrameQueue upload_queue;
     T_CaptureContext capture_ctx;
     T_DisplayContext display_ctx;
+    T_UploadContext upload_ctx;
     pthread_t capture_tid;
     pthread_t display_tid;
+    pthread_t upload_tid;
     T_VideoAppConfig tVideoAppConfig;
 
     memset(&tVideoDevice, 0, sizeof(tVideoDevice));
     memset(&display_queue, 0, sizeof(display_queue));
+    memset(&upload_queue, 0, sizeof(upload_queue));
     memset(&capture_ctx, 0, sizeof(capture_ctx));
     memset(&display_ctx, 0, sizeof(display_ctx));
+    memset(&upload_ctx, 0, sizeof(upload_ctx));
 
     InitAppConfig(&tVideoAppConfig);
     if (ParseArgs(argc, argv, &tVideoAppConfig) != 0)
@@ -290,6 +298,16 @@ int main(int argc, char **argv)
         return -1;
     }
 
+    iError = FrameQueueInit(&upload_queue);
+    if (iError != FRAME_QUEUE_OK)
+    {
+        DBG_PRINTF("FrameQueueInit failed, ret=%d\n", iError);
+        FrameQueueDestroy(&display_queue);
+        tVideoDevice.ptOPr->StopDevice(&tVideoDevice);
+        tVideoDevice.ptOPr->ExitDevice(&tVideoDevice);
+        return -1;
+    }
+
     capture_ctx.video_device = &tVideoDevice;
     capture_ctx.display_queue = &display_queue;
 
@@ -297,10 +315,30 @@ int main(int argc, char **argv)
     display_ctx.video_convert = ptVideoConvert;
     display_ctx.frame_buf = &tFrameBuf;
 
+    capture_ctx.upload_queue = &upload_queue;
+
+    upload_ctx.upload_queue = &upload_queue;
+    upload_ctx.server_url = DEFAULT_DETECT_URL;
+
     iError = pthread_create(&display_tid, NULL, DisplayThread, &display_ctx);
     if (iError)
     {
         DBG_PRINTF("pthread_create DisplayThread failed, ret=%d\n", iError);
+        FrameQueueDestroy(&upload_queue);
+        FrameQueueDestroy(&display_queue);
+        tVideoDevice.ptOPr->StopDevice(&tVideoDevice);
+        tVideoDevice.ptOPr->ExitDevice(&tVideoDevice);
+        return -1;
+    }
+
+    iError = pthread_create(&upload_tid, NULL, UploadThread, &upload_ctx);
+    if (iError)
+    {
+        DBG_PRINTF("pthread_create UploadThread failed, ret=%d\n", iError);
+        FrameQueueStop(&display_queue);
+        FrameQueueStop(&upload_queue);
+        pthread_join(display_tid, NULL);
+        FrameQueueDestroy(&upload_queue);
         FrameQueueDestroy(&display_queue);
         tVideoDevice.ptOPr->StopDevice(&tVideoDevice);
         tVideoDevice.ptOPr->ExitDevice(&tVideoDevice);
@@ -312,7 +350,10 @@ int main(int argc, char **argv)
     {
         DBG_PRINTF("pthread_create CaptureThread failed, ret=%d\n", iError);
         FrameQueueStop(&display_queue);
+        FrameQueueStop(&upload_queue);
         pthread_join(display_tid, NULL);
+        pthread_join(upload_tid, NULL);
+        FrameQueueDestroy(&upload_queue);
         FrameQueueDestroy(&display_queue);
         tVideoDevice.ptOPr->StopDevice(&tVideoDevice);
         tVideoDevice.ptOPr->ExitDevice(&tVideoDevice);
@@ -322,8 +363,11 @@ int main(int argc, char **argv)
     /* 正常情况下采集线程持续运行；异常退出时会 Stop 队列唤醒显示线程。 */
     pthread_join(capture_tid, NULL);
     FrameQueueStop(&display_queue);
+    FrameQueueStop(&upload_queue);
     pthread_join(display_tid, NULL);
+    pthread_join(upload_tid, NULL);
 
+    FrameQueueDestroy(&upload_queue);
     FrameQueueDestroy(&display_queue);
     tVideoDevice.ptOPr->StopDevice(&tVideoDevice);
     tVideoDevice.ptOPr->ExitDevice(&tVideoDevice);

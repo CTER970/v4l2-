@@ -9,6 +9,7 @@
 typedef struct CaptureContext {
     T_VideoDevice *video_device;
     T_FrameQueue *display_queue;
+    T_FrameQueue *upload_queue;
 } T_CaptureContext;
 
 typedef struct DisplayContext {
@@ -16,5 +17,10 @@ typedef struct DisplayContext {
     PT_VideoConvert video_convert;
     T_VideoBuf *frame_buf;
 } T_DisplayContext;
+
+typedef struct UploadContext {
+    T_FrameQueue *upload_queue;
+    const char *server_url;
+} T_UploadContext;
 
 #endif /* _THREAD_CONTEXT_H */

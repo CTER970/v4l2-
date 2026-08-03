@@ -82,6 +82,7 @@ int UploadFileToServer(const char *filename,
 		goto cleanup;
 	}
 
+	/* frame_id 与 capture_ts_ms 用于服务端日志、延迟统计和请求追踪，不参与图像内容解析。 */
 	snprintf(frame_id_str, sizeof(frame_id_str), "%lu", frame_id);
 	part = curl_mime_addpart(mime);
 	if (!part ||
@@ -105,6 +106,7 @@ int UploadFileToServer(const char *filename,
 		}
 	}
 
+	/* response_buf 由调用者提供，WriteCallback 只在该固定缓冲区内截断写入。 */
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_MIMEPOST, mime);       /* multipart POST */
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);  /* 返回数据写入 ctx */
