@@ -1,6 +1,6 @@
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
-#include <sys/time.h>
 
 #include "display_thread.h"
 #include "thread_context.h"
@@ -9,17 +9,9 @@
 #include <config.h>
 #include <disp_manager.h>
 #include <frame_queue.h>
+#include <monotime.h>
+#include <perf_stat.h>
 #include <render.h>
-
-static long long GetTimeMs(void)
-{
-    struct timeval tv;
-
-    if (gettimeofday(&tv, NULL) != 0)
-        return -1;
-
-    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-}
 
 static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
                           PT_VideoBuf src_buf,
@@ -97,6 +89,9 @@ void *DisplayThread(void *arg)
     unsigned long last_display_frames = 0;
     long long last_stats_ms;
     long long now_ms;
+    long long t0, t1;
+    long long e2e_p95, conv_p95, zoom_p95, merge_p95, flush_p95;
+    T_PerfWin pw_e2e, pw_convert, pw_zoom, pw_merge, pw_flush;
     int ret;
     int top_left_x;
     int top_left_y;
@@ -106,7 +101,12 @@ void *DisplayThread(void *arg)
 
     memset(&convert_buf, 0, sizeof(convert_buf));
     memset(&zoom_buf, 0, sizeof(zoom_buf));
-    last_stats_ms = GetTimeMs();
+    PerfWinInit(&pw_e2e);
+    PerfWinInit(&pw_convert);
+    PerfWinInit(&pw_zoom);
+    PerfWinInit(&pw_merge);
+    PerfWinInit(&pw_flush);
+    last_stats_ms = MonoTimeMs();
 
     convert_buf.iPixelFormat = ctx->frame_buf->iPixelFormat;
     convert_buf.tPixelDatas.iBpp = ctx->frame_buf->tPixelDatas.iBpp;
@@ -138,7 +138,10 @@ void *DisplayThread(void *arg)
                 continue;
             }
 
+            t0 = MonoTimeMs();
             ret = ctx->video_convert->Convert(cur_buf, &convert_buf);
+            t1 = MonoTimeMs();
+            PerfWinPush(&pw_convert, t1 - t0);
             if (ret)
             {
                 DBG_PRINTF("DisplayThread: Convert %s failed, ret=%d, frame_id=%lu\n",
@@ -152,6 +155,7 @@ void *DisplayThread(void *arg)
         if (cur_buf->tPixelDatas.iWidth > ctx->frame_buf->tPixelDatas.iWidth ||
             cur_buf->tPixelDatas.iHeight > ctx->frame_buf->tPixelDatas.iHeight)
         {
+            t0 = MonoTimeMs();
             ret = PrepareZoomBuf(&zoom_buf, cur_buf, ctx->frame_buf);
             if (ret)
             {
@@ -162,6 +166,8 @@ void *DisplayThread(void *arg)
             }
 
             ret = PicZoom(&cur_buf->tPixelDatas, &zoom_buf.tPixelDatas);
+            t1 = MonoTimeMs();
+            PerfWinPush(&pw_zoom, t1 - t0);
             if (ret)
             {
                 DBG_PRINTF("DisplayThread: PicZoom failed, ret=%d, frame_id=%lu\n",
@@ -178,9 +184,12 @@ void *DisplayThread(void *arg)
             (ctx->frame_buf->tPixelDatas.iHeight - cur_buf->tPixelDatas.iHeight) / 2;
 
         /* 将当前帧居中合成到 framebuffer 缓存，再一次性 flush 到真实 LCD。 */
+        t0 = MonoTimeMs();
         ret = PicMerge(top_left_x, top_left_y,
                        &cur_buf->tPixelDatas,
                        &ctx->frame_buf->tPixelDatas);
+        t1 = MonoTimeMs();
+        PerfWinPush(&pw_merge, t1 - t0);
         if (ret)
         {
             DBG_PRINTF("DisplayThread: PicMerge failed, ret=%d, frame_id=%lu\n",
@@ -189,15 +198,32 @@ void *DisplayThread(void *arg)
             continue;
         }
 
+        t0 = MonoTimeMs();
         FlushPixelDatasToDev(&ctx->frame_buf->tPixelDatas);
+        t1 = MonoTimeMs();
+        PerfWinPush(&pw_flush, t1 - t0);
+
         display_frames++;
 
-        now_ms = GetTimeMs();
+        /* 端到端延迟：从采集盖戳到刷屏完成。 */
+        if (frame->mono_ts_ms > 0)
+            PerfWinPush(&pw_e2e, t1 - frame->mono_ts_ms);
+
+        now_ms = MonoTimeMs();
         if (last_stats_ms >= 0 && now_ms - last_stats_ms >= 1000)
         {
-            DBG_PRINTF("STAT display: display_fps=%lu\n",
-                       (display_frames - last_display_frames) * 1000 /
-                           (unsigned long)(now_ms - last_stats_ms));
+            PerfWinStats(&pw_e2e, NULL, &e2e_p95, NULL, NULL);
+            PerfWinStats(&pw_convert, NULL, &conv_p95, NULL, NULL);
+            PerfWinStats(&pw_zoom, NULL, &zoom_p95, NULL, NULL);
+            PerfWinStats(&pw_merge, NULL, &merge_p95, NULL, NULL);
+            PerfWinStats(&pw_flush, NULL, &flush_p95, NULL, NULL);
+            printf("STAT display: display_fps=%lu e2e_p95=%lldms convert_p95=%lldms zoom_p95=%lldms merge_p95=%lldms flush_p95=%lldms disp_q=%d/%d/%d\n",
+                   (display_frames - last_display_frames) * 1000 /
+                       (unsigned long)(now_ms - last_stats_ms),
+                   e2e_p95, conv_p95, zoom_p95, merge_p95, flush_p95,
+                   FrameQueueCount(ctx->display_queue),
+                   FrameQueueMaxCount(ctx->display_queue),
+                   FrameQueueFullCount(ctx->display_queue));
             last_display_frames = display_frames;
             last_stats_ms = now_ms;
         }
