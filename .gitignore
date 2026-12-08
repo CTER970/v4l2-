@@ -1,6 +1,8 @@
 # Local/editor state
 .agents/
 .claude/
+# AGENTS.md is a private notes file; this repo is public
+AGENTS.md
 .vscode/
 desktop.ini
 
