@@ -1,3 +1,10 @@
+/*
+ * display_thread.c —— 显示线程主循环: 把摄像头帧变成 LCD 画面 (消费 display_queue)
+ * 上游: display_queue <- thread/capture_thread.c
+ * 下游: convert/ (格式转换, 经 video_convert 函数表); zoom.c / merge.c (缩放与合成, 缓冲由本文件的 PrepareZoomBuf 准备);
+ *       display/ (FlushPixelDatasToDev 刷到 framebuffer)
+ * 生命周期: 由 main.c 创建并 join; display_queue 被 Stop 且取空后退出, 退出前释放转换输出缓冲和缩放缓冲
+ */
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +20,12 @@
 #include <perf_stat.h>
 #include <render.h>
 
+/*
+ * 职责: 按 LCD 大小和原图宽高比算出缩放后的尺寸, 并准备好缩放输出缓冲
+ * 调用: 只有 DisplayThread 调用, 且只在画面超出屏幕时调
+ * 数据: src_buf 是待缩放的帧, frame_buf 是 LCD; 结果的尺寸和缓冲写进 zoom_buf.
+ *       缓冲归 DisplayThread (退出时 free), 只在需要的尺寸变大时重新 malloc, 变小时复用, 避免每帧分配释放
+ */
 static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
                           PT_VideoBuf src_buf,
                           PT_VideoBuf frame_buf)
@@ -40,7 +53,7 @@ static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
 
     old_total_bytes = zoom_buf->tPixelDatas.iTotalBytes;
 
-    /* 按原图宽高比缩放到 LCD 内部，避免简单拉伸导致画面变形。 */
+    /* 按原图宽高比缩放到 LCD 以内, 避免直接拉伸导致画面变形 */
     zoom_buf->iPixelFormat = frame_buf->iPixelFormat;
     zoom_buf->tPixelDatas.iWidth = lcd_width;
     zoom_buf->tPixelDatas.iHeight = (int)(lcd_width * ratio);
@@ -62,7 +75,6 @@ static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
     if (zoom_buf->tPixelDatas.aucPixelDatas &&
         old_total_bytes < zoom_buf->tPixelDatas.iTotalBytes)
     {
-        /* LCD 或输入尺寸变大时重新分配缓存；变小时复用旧缓存，减少 malloc/free。 */
         free(zoom_buf->tPixelDatas.aucPixelDatas);
         zoom_buf->tPixelDatas.aucPixelDatas = NULL;
     }
@@ -78,6 +90,14 @@ static int PrepareZoomBuf(PT_VideoBuf zoom_buf,
     return 0;
 }
 
+/*
+ * 职责: 显示线程主循环——取帧、格式转换、(超屏才)缩放、居中合成、刷屏, 然后释放这一帧
+ * 调用: main.c 用 pthread_create 启动. 它调 video_convert->Convert (convert/ 的转换模块)、zoom.c 的 PicZoom、
+ *       merge.c 的 PicMerge、disp_manager.c 的 FlushPixelDatasToDev
+ * 数据: 帧来自 display_queue, 用完由本线程 AppOwnedFrameDestroy; convert_buf 的像素缓冲和 zoom_buf 的缓冲都归本线程, 跨帧复用.
+ *       每秒打印一行 STAT
+ * 退出: Pop 返回 FRAME_QUEUE_STOPPED 时退出; 单帧处理失败只丢这一帧, 不退出
+ */
 void *DisplayThread(void *arg)
 {
     T_DisplayContext *ctx = arg;
@@ -113,6 +133,7 @@ void *DisplayThread(void *arg)
 
     while (1)
     {
+        /* 1. 取帧: 队列空时阻塞; 队列停用并取空后跳出循环 */
         frame = NULL;
         ret = FrameQueuePop(ctx->display_queue, &frame);
         if (ret == FRAME_QUEUE_STOPPED)
@@ -129,7 +150,7 @@ void *DisplayThread(void *arg)
 
         if (cur_buf->iPixelFormat != ctx->frame_buf->iPixelFormat)
         {
-            /* 摄像头格式和 framebuffer 格式不同，先转换成可直接显示的像素布局。 */
+            /* 2. 格式转换: 摄像头格式和 framebuffer 不同时才转, 结果放进复用的 convert_buf */
             if (!ctx->video_convert)
             {
                 DBG_PRINTF("DisplayThread: missing video converter, frame_id=%lu\n",
@@ -152,6 +173,7 @@ void *DisplayThread(void *arg)
             cur_buf = &convert_buf;
         }
 
+        /* 3. 缩放: 画面超出屏幕才缩放, 结果放进复用的 zoom_buf */
         if (cur_buf->tPixelDatas.iWidth > ctx->frame_buf->tPixelDatas.iWidth ||
             cur_buf->tPixelDatas.iHeight > ctx->frame_buf->tPixelDatas.iHeight)
         {
@@ -183,7 +205,7 @@ void *DisplayThread(void *arg)
         top_left_y =
             (ctx->frame_buf->tPixelDatas.iHeight - cur_buf->tPixelDatas.iHeight) / 2;
 
-        /* 将当前帧居中合成到 framebuffer 缓存，再一次性 flush 到真实 LCD。 */
+        /* 4. 居中合成: 算出左上角坐标, 把当前帧逐行拷进 framebuffer (merge.c 的 PicMerge), 画面直接写进显存 */
         t0 = MonoTimeMs();
         ret = PicMerge(top_left_x, top_left_y,
                        &cur_buf->tPixelDatas,
@@ -199,16 +221,18 @@ void *DisplayThread(void *arg)
         }
 
         t0 = MonoTimeMs();
+        /* 5. 刷屏: 画面已经在显存里, 这一步实际不会发生拷贝 (见 fb.c 的 FBShowPage) */
         FlushPixelDatasToDev(&ctx->frame_buf->tPixelDatas);
         t1 = MonoTimeMs();
         PerfWinPush(&pw_flush, t1 - t0);
 
         display_frames++;
 
-        /* 端到端延迟：从采集盖戳到刷屏完成。 */
+        /* 端到端延迟: 从采集盖戳 (mono_ts_ms) 算到刷屏结束 */
         if (frame->mono_ts_ms > 0)
             PerfWinPush(&pw_e2e, t1 - frame->mono_ts_ms);
 
+        /* 6. 每秒一行 STAT */
         now_ms = MonoTimeMs();
         if (last_stats_ms >= 0 && now_ms - last_stats_ms >= 1000)
         {

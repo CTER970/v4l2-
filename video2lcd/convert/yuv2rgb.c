@@ -1,11 +1,18 @@
 
+/*
+ * yuv2rgb.c —— 转换模块: 把 YUYV (YUV422 打包格式) 转成 LCD 能显示的 RGB565 / RGB32
+ * 上游: convert_manager.c 按格式选中本模块后, 由 thread/display_thread.c 调 Convert
+ * 下游: color.c 的查表宏 (R_FROMYV / G_FROMYUV / B_FROMYU, 第三方 GspcaGui 代码), 查表由 initLut 预先生成; 转换思路参考 luvcview
+ * 输出: 写进调用方给的 ptVideoBufOut (DisplayThread 的 convert_buf, 跨帧复用, 第一帧 malloc)
+ */
+
 #include <convert_manager.h>
 #include <stdlib.h>
 #include "color.h"
 
+/* 判断本模块是否支持 "输入格式 -> 输出格式": 输入必须是 YUYV, 输出是 RGB565 或 RGB32 */
 static int isSupportYuv2Rgb(int iPixelFormatIn, int iPixelFormatOut)
 {
-    /* YUYV 是摄像头常见的 YUV422 打包格式, 输出只支持 LCD 常见 RGB565/RGB32 */
     if (iPixelFormatIn != V4L2_PIX_FMT_YUYV)
         return 0;
     if ((iPixelFormatOut != V4L2_PIX_FMT_RGB565) && (iPixelFormatOut != V4L2_PIX_FMT_RGB32))
@@ -15,7 +22,7 @@ static int isSupportYuv2Rgb(int iPixelFormatIn, int iPixelFormatOut)
     return 1;
 }
 
-/* YUYV 是 YUV422 打包格式, 每 4 字节 (Y0 U Y1 V) 表示 2 个像素, 两像素共享 U/V */
+/* YUYV -> RGB565. YUYV 每 4 字节是 (Y0 U Y1 V), 两个像素共用一组 U/V; 只被 Yuv2RgbConvert 调用 */
 
 static unsigned int
 Pyuv422torgb565(unsigned char * input_ptr, unsigned char * output_ptr, unsigned int image_width, unsigned int image_height)
@@ -63,7 +70,7 @@ Pyuv422torgb565(unsigned char * input_ptr, unsigned char * output_ptr, unsigned 
 	return 0;
 }
 
-/* YUYV -> RGB32, 输出 0x00RRGGBB */
+/* YUYV -> RGB32 (0x00RRGGBB); 只被 Yuv2RgbConvert 调用 */
 
 static unsigned int
 Pyuv422torgb32(unsigned char * input_ptr, unsigned char * output_ptr, unsigned int image_width, unsigned int image_height)
@@ -100,7 +107,11 @@ Pyuv422torgb32(unsigned char * input_ptr, unsigned char * output_ptr, unsigned i
 	return 0;
 }
 
-/* YUV(YUYV) 转 RGB 转换主入口, 参考 luvcview 思路 */
+/*
+ * 职责: 把一帧 YUYV 转成 RGB565 或 RGB32, 写进输出缓冲
+ * 调用: 只有 DisplayThread 调用 (经 video_convert->Convert)
+ * 数据: 输出哪种 RGB 由 ptVideoBufOut->iPixelFormat 决定; 输出缓冲第一帧 malloc 之后复用, 由 Yuv2RgbConvertExit 释放
+ */
 static int Yuv2RgbConvert(PT_VideoBuf ptVideoBufIn, PT_VideoBuf ptVideoBufOut)
 {
     PT_PixelDatas ptPixelDatasIn  = &ptVideoBufIn->tPixelDatas;
@@ -142,7 +153,7 @@ static int Yuv2RgbConvert(PT_VideoBuf ptVideoBufIn, PT_VideoBuf ptVideoBufOut)
     return -1;
 }
 
-/* 释放转换输出缓冲区内存 */
+/* 释放第一帧分配的输出缓冲; DisplayThread 退出时经 video_convert->ConvertExit 调用 */
 static int Yuv2RgbConvertExit(PT_VideoBuf ptVideoBufOut)
 {
     if (ptVideoBufOut->tPixelDatas.aucPixelDatas)
@@ -153,7 +164,7 @@ static int Yuv2RgbConvertExit(PT_VideoBuf ptVideoBufOut)
     return 0;
 }
 
-/* yuv2rgb 转换模块描述符, 注册到 convert_manager 链表 */
+/* 模块描述符: Yuv2RgbInit 把它注册进 convert_manager.c 的链表 */
 static T_VideoConvert g_tYuv2RgbConvert = {
     .name        = "yuv2rgb",
     .isSupport   = isSupportYuv2Rgb,
@@ -163,7 +174,7 @@ static T_VideoConvert g_tYuv2RgbConvert = {
 
 extern void initLut(void);
 
-/* 初始化 YUV 查表并注册 yuv2rgb 转换模块 */
+/* 生成 YUV 查表 (color.c 的 initLut) 并注册本模块; 由 convert_manager.c 的 VideoConvertInit 调用 */
 int Yuv2RgbInit(void)
 {
     initLut();

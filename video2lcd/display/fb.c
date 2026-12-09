@@ -1,3 +1,9 @@
+/*
+ * fb.c —— framebuffer 显示设备模块: 把 /dev/fb0 的显存 mmap 进来, 提供初始化、清屏、刷屏
+ * 上游: disp_manager.c 经函数表 g_tFBOpr 调用 (SelectAndInitDefaultDispDev 调 FBDeviceInit, FlushPixelDatasToDev 调 FBShowPage)
+ * 数据: g_pucFBMem 就是整块显存, 写它屏幕就变; disp_manager.c 的 GetVideoBufForDisplay 把它交给显示线程直接写
+ */
+
 #include <config.h>
 #include <disp_manager.h>
 #include <sys/types.h>
@@ -24,9 +30,7 @@ static unsigned int g_dwScreenSize;
 static unsigned int g_dwLineWidth;
 static unsigned int g_dwPixelWidth;
 
-/* framebuffer 显示模块的操作表。
- * disp_manager.c 通过这些函数指针完成显示初始化、清屏和刷屏。
- */
+/* framebuffer 模块的函数表: FBInit 把它注册进 disp_manager.c; iXres / iYres / pucDispMem 等字段由 FBDeviceInit 填 */
 static T_DispOpr g_tFBOpr = {
 	.name        = "fb",
 	.DeviceInit  = FBDeviceInit,
@@ -35,7 +39,11 @@ static T_DispOpr g_tFBOpr = {
 	.ShowPage    = FBShowPage,
 };
 
-/* framebuffer 显示设备的初始化: 打开设备、获取屏幕参数、mmap 显存 */
+/*
+ * 职责: 打开 /dev/fb0, 读出屏幕参数, 把显存 mmap 进来, 再把分辨率、bpp、显存地址填进函数表
+ * 调用: 只有 SelectAndInitDefaultDispDev (disp_manager.c) 调用, 即 main 初始化的"显示层"一步
+ * 数据: 填的是 g_tFBOpr 的 iXres / iYres / iBpp / iLineWidth / pucDispMem, disp_manager.c 靠它们工作
+ */
 static int FBDeviceInit(void)
 {
 	int ret;
@@ -61,8 +69,8 @@ static int FBDeviceInit(void)
 	}
 	
 	g_dwScreenSize = g_tFBVar.xres * g_tFBVar.yres * g_tFBVar.bits_per_pixel / 8;
-	/* mmap 后 g_pucFBMem 指向真实显存, 写这块内存即可改变屏幕显示 */
 	g_pucFBMem = (unsigned char *)mmap(NULL , g_dwScreenSize, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, 0);
+	/* 已知缺陷: mmap 失败返回的是 MAP_FAILED (-1), 这个"小于 0"的判断拦不住失败 */
 	if (0 > g_pucFBMem)	
 	{
 		DBG_PRINTF("can't mmap\n");
@@ -82,7 +90,7 @@ static int FBDeviceInit(void)
 }
 
 
-/* 设置 FrameBuffer 指定像素的颜色, dwColor 为 0x00RRGGBB */
+/* 设置 (iX, iY) 处一个像素的颜色, dwColor 为 0x00RRGGBB; 挂在函数表里, 当前没有被调用 */
 static int FBShowPixel(int iX, int iY, unsigned int dwColor)
 {
 	unsigned char *pucFB;
@@ -138,10 +146,13 @@ static int FBShowPixel(int iX, int iY, unsigned int dwColor)
 	return 0;
 }
 
-/* 将整屏像素数据 memcpy 到 framebuffer 显存 */
+/*
+ * 职责: 把一页像素数据显示到屏幕: 源不是显存时 memcpy 进显存, 源已经是显存就什么都不做
+ * 调用: 只有 FlushPixelDatasToDev (disp_manager.c) 调用, 即 DisplayThread 每帧的最后一步
+ * 数据: 本项目里 DisplayThread 用 PicMerge 直接写显存, 传进来的指针就是显存地址, 所以总走"跳过"分支
+ */
 static int FBShowPage(PT_PixelDatas ptPixelDatas)
 {
-    /* 如果源数据已经指向 framebuffer, 就不需要重复 memcpy */
     if (g_tFBOpr.pucDispMem != ptPixelDatas->aucPixelDatas)
     {
     	memcpy(g_tFBOpr.pucDispMem, ptPixelDatas->aucPixelDatas, ptPixelDatas->iTotalBytes);
@@ -149,7 +160,7 @@ static int FBShowPage(PT_PixelDatas ptPixelDatas)
 	return 0;
 }
 
-/* 用 dwBackColor 清屏 */
+/* 用 dwBackColor 清屏; 由 SelectAndInitDefaultDispDev 在初始化时调一次 */
 static int FBCleanScreen(unsigned int dwBackColor)
 {
 	unsigned char *pucFB;
@@ -209,7 +220,7 @@ static int FBCleanScreen(unsigned int dwBackColor)
 	return 0;
 }
 
-/* 注册 framebuffer 显示设备到 disp_manager */
+/* 把 framebuffer 模块注册进 disp_manager.c; 由 DisplayInit 调用 */
 int FBInit(void)
 {
 	return RegisterDispOpr(&g_tFBOpr);
@@ -217,13 +228,13 @@ int FBInit(void)
 
 
 
+/* 单独打开 framebuffer 打印分辨率和 bpp; 当前没有被调用 (--query 模式只查摄像头, 见 main.c) */
 int FbPrintInfo(void)
 {
 int ret;
 int fd_dis;
 static struct fb_var_screeninfo g_tFBVar;
 
-	/* 查询模式下单独打开 framebuffer, 只打印显示参数, 不初始化完整显示链路 */
 	fd_dis = open(FB_DEVICE_NAME, O_RDWR);
 	if (0 > fd_dis)
 	{

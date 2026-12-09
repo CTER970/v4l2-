@@ -5,16 +5,25 @@
 #include "app_owned_frame.h"
 
 /*
- * 模块级内存统计：Create 在采集线程，Destroy 在显示/上传线程，跨线程更新，
- * 用一把静态互斥锁保护。锁用 PTHREAD_MUTEX_INITIALIZER 静态初始化，随进程
- * 生命周期存在，无需 init/destroy。统计仅供监控/日志，不参与正确性逻辑。
+ * app_owned_frame.c —— 应用自有帧: 把驱动 buffer 里的一帧深拷贝成归应用所有的内存, 并负责销毁
+ * 上游: thread/capture_thread.c (唯一的生产者, 每帧调 Create 两次)
+ * 下游: 帧经 frame_queue.c 流向 display_thread.c / upload_thread.c, 由消费者调 Destroy;
+ *       队列满时被淘汰的帧由 FrameQueuePush 调 Destroy
+ * 统计: 下面的四个计数只供 STAT 日志判断有没有帧泄漏, 不参与正确性逻辑
  */
-static pthread_mutex_t g_stat_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_mutex_t g_stat_mutex = PTHREAD_MUTEX_INITIALIZER; /* 统计在采集/显示/上传三条线程里更新, 所以加锁 */
 static unsigned long g_alloc_count = 0;   /* 累计创建次数 */
 static unsigned long g_free_count = 0;    /* 累计销毁次数 */
-static unsigned long g_alive_count = 0;   /* 当前存活帧数（=alloc-free） */
+static unsigned long g_alive_count = 0;   /* 当前存活帧数 (=alloc-free) */
 static unsigned long g_bytes_in_use = 0;  /* 当前存活帧图像数据总字节 */
 
+/*
+ * 职责: 深拷贝出一帧应用自有副本——驱动 buffer 归还后数据依然有效, 才能交给别的线程
+ * 调用: 只有 CaptureThread 调用, 每帧 2 次 (显示副本 + 上传副本)
+ * 数据: src 只读, aucPixelDatas 指向 V4L2 mmap buffer, 字节数取自 DQBUF 的 bytesused;
+ *       新帧占 2 块 malloc (帧描述 + 图像数据), 任一失败返回 NULL 且不泄漏
+ */
 T_AppOwnedFrame *AppOwnedFrameCreateFromVideoBuf(
     const T_VideoBuf *src,
     unsigned long frame_id,
@@ -24,44 +33,33 @@ T_AppOwnedFrame *AppOwnedFrameCreateFromVideoBuf(
     unsigned char *data;
     int size;
 
-    /* src 必须描述一帧有效图像，数据地址不能为空。 */
     if (!src || !src->tPixelDatas.aucPixelDatas)
         return NULL;
 
-    /* iTotalBytes 来自 V4L2 DQBUF 返回的 bytesused。 */
     size = src->tPixelDatas.iTotalBytes;
     if (size <= 0)
         return NULL;
 
-    /* 第一块内存用于保存帧描述、帧编号和采集时间戳。 */
     frame = malloc(sizeof(*frame));
     if (!frame)
         return NULL;
 
-    /* 第二块内存用于保存真正的图像数据，大小只取当前帧有效字节数。 */
     data = malloc((size_t)size);
     if (!data)
     {
-        /* 图像内存申请失败时，释放已经申请的外层结构体。 */
         free(frame);
         return NULL;
     }
 
-    /* 必须在采集线程执行 QBUF 之前完成深拷贝。 */
     memcpy(data, src->tPixelDatas.aucPixelDatas, (size_t)size);
 
-    /*
-     * 结构体赋值会复制宽、高、格式、大小等所有图像描述字段，
-     * 同时也会浅拷贝 src 中的 mmap 地址。所以下一行必须立即把
-     * 数据指针替换为刚才 malloc 并完成深拷贝的应用内存地址。
-     */
+    /* 整体赋值会连带拷走 src 的 mmap 地址, 下一行必须立刻换成深拷贝地址 */
     frame->owned_video_buf = *src;
     frame->owned_video_buf.tPixelDatas.aucPixelDatas = data;
 
-    /* 保存随帧传递的业务信息，不需要转换成字符串。 */
     frame->frame_id = frame_id;
     frame->ts_ms = ts_ms;
-    frame->mono_ts_ms = 0; /* 由采集线程在 Create 后盖戳，0 表示未设置 */
+    frame->mono_ts_ms = 0; /* 由采集线程在 Create 后盖戳, 0 表示未设置 */
 
     pthread_mutex_lock(&g_stat_mutex);
     g_alloc_count++;
@@ -72,6 +70,11 @@ T_AppOwnedFrame *AppOwnedFrameCreateFromVideoBuf(
     return frame;
 }
 
+/*
+ * 职责: 销毁一帧的两块 malloc 并更新统计; 可传 NULL
+ * 调用: CaptureThread (入队失败时)、FrameQueuePush (淘汰最旧帧)、
+ *       DisplayThread / UploadThread (用完后)
+ */
 void AppOwnedFrameDestroy(T_AppOwnedFrame *frame)
 {
     unsigned long size;
@@ -79,13 +82,12 @@ void AppOwnedFrameDestroy(T_AppOwnedFrame *frame)
     if (!frame)
         return;
 
-    /* 先记录本帧字节数，再释放，用于更新统计。 */
+    /* free 之前先记下字节数, 更新统计要用 */
     size = (unsigned long)frame->owned_video_buf.tPixelDatas.iTotalBytes;
 
-    /* owned_video_buf 的数据指针由本模块申请，因此由本模块释放。 */
+    /* 两块内存都由 Create 申请, 都在这里释放 */
     free(frame->owned_video_buf.tPixelDatas.aucPixelDatas);
 
-    /* 图像数据释放后，再释放包含描述信息的外层帧结构体。 */
     free(frame);
 
     pthread_mutex_lock(&g_stat_mutex);
@@ -99,6 +101,7 @@ void AppOwnedFrameDestroy(T_AppOwnedFrame *frame)
     pthread_mutex_unlock(&g_stat_mutex);
 }
 
+/* 读内存统计供 CaptureThread 的每秒 STAT 使用; 持锁读取, 四个输出指针任一可为 NULL */
 void AppOwnedFrameGetStats(unsigned long *alloc_count,
                            unsigned long *free_count,
                            unsigned long *alive_count,

@@ -1,4 +1,12 @@
 
+/*
+ * disp_manager.c —— 显示设备管理层: 用链表登记显示设备模块, 对上提供"分辨率 / 显存 / 刷屏"三种能力
+ * 上游: 设备模块自己注册 (当前只有 fb.c 的 FBInit, 即 framebuffer); 对上的调用方是 main.c 和 display_thread.c
+ * 下游: 经 g_ptDefaultDispOpr 的函数指针落到 fb.c
+ * 说明: 主链路只用到本文件上半部分 (RegisterDispOpr 到 FlushPixelDatasToDev);
+ *       下半部分的 VideoMem 体系 (从 AllocVideoMem 起) 是课程项目遗留的页面缓存, 当前没有任何代码调用
+ */
+
 #include <config.h>
 #include <disp_manager.h>
 #include <string.h>
@@ -7,12 +15,11 @@ static PT_DispOpr g_ptDispOprHead;
 static PT_DispOpr g_ptDefaultDispOpr;
 static PT_VideoMem g_ptVideoMemHead;
 
-/* 注册"显示模块", 把所能支持的显示设备的操作函数放入链表 */
+/* 把一个显示设备模块挂到链表尾部; 由 fb.c 的 FBInit 调用 */
 int RegisterDispOpr(PT_DispOpr ptDispOpr)
 {
 	PT_DispOpr ptTmp;
 
-	/* 显示设备按模块链表注册, 当前主要使用 framebuffer("fb") */
 	if (!g_ptDispOprHead)
 	{
 		g_ptDispOprHead   = ptDispOpr;
@@ -33,7 +40,7 @@ int RegisterDispOpr(PT_DispOpr ptDispOpr)
 }
 
 
-/* 显示本程序能支持的"显示模块" */
+/* 打印已注册的显示模块名; 当前没有被调用 */
 void ShowDispOpr(void)
 {
 	int i = 0;
@@ -46,7 +53,7 @@ void ShowDispOpr(void)
 	}
 }
 
-/* 根据名字取出指定的"显示模块" */
+/* 按名字查显示模块; 只被本文件的 SelectAndInitDefaultDispDev 调用 */
 PT_DispOpr GetDispOpr(char *pcName)
 {
 	PT_DispOpr ptTmp = g_ptDispOprHead;
@@ -62,10 +69,13 @@ PT_DispOpr GetDispOpr(char *pcName)
 	return NULL;
 }
 
-/* 根据名字取出指定的"显示模块", 调用它的初始化函数, 并且清屏 */
+/*
+ * 职责: 按名字选定默认显示设备, 初始化它并清屏
+ * 调用: 只有 main.c 调用 (初始化的"显示层"一步), 当前传的名字是 "fb"
+ * 数据: 选中的模块存进 g_ptDefaultDispOpr, 之后取分辨率、取显存、刷屏都走它
+ */
 void SelectAndInitDefaultDispDev(char *name)
 {
-	/* 之后 main.c 通过全局默认显示设备取分辨率/显存 */
 	g_ptDefaultDispOpr = GetDispOpr(name);
 	if (g_ptDefaultDispOpr)
 	{
@@ -76,13 +86,17 @@ void SelectAndInitDefaultDispDev(char *name)
 
 
 
-/* 返回事先用 SelectAndInitDefaultDispDev 选定的默认显示模块 */
+/* 返回默认显示模块; 当前没有被调用 */
 PT_DispOpr GetDefaultDispDev(void)
 {
 	return g_ptDefaultDispOpr;
 }
 
-/* 获得所使用的显示设备的分辨率和BPP */
+/*
+ * 职责: 读出默认显示设备的分辨率和每像素位数
+ * 调用: video/v4l2.c 的 V4l2InitDevice (没指定分辨率时拿 LCD 分辨率做缺省值); 下面未使用的 AllocVideoMem 也调
+ * 数据: 三个出参; 没有默认显示设备时返回 -1
+ */
 int GetDispResolution(int *piXres, int *piYres, int *piBpp)
 {
 	if (g_ptDefaultDispOpr)
@@ -98,9 +112,13 @@ int GetDispResolution(int *piXres, int *piYres, int *piBpp)
 	}
 }
 
+/*
+ * 职责: 把整块 framebuffer 显存包装成一个 T_VideoBuf, 让显示线程能用统一的像素接口写屏
+ * 调用: 只有 main.c 调用, 结果存进 main 的 tFrameBuf, 再经 T_DisplayContext 交给 DisplayThread
+ * 数据: aucPixelDatas 直接指向显存 (不是拷贝); 像素格式按 bpp 定为 RGB565 或 RGB32
+ */
 int GetVideoBufForDisplay(PT_VideoBuf ptFrameBuf)
 {
-    /* 把 framebuffer 包装成 T_VideoBuf, 让后续 PicMerge/Flush 用统一 PixelDatas 接口处理显示内存 */
     ptFrameBuf->iPixelFormat = (g_ptDefaultDispOpr->iBpp == 16) ? V4L2_PIX_FMT_RGB565 : \
                                    (g_ptDefaultDispOpr->iBpp == 32) ?  V4L2_PIX_FMT_RGB32 : \
                                            0;
@@ -113,14 +131,20 @@ int GetVideoBufForDisplay(PT_VideoBuf ptFrameBuf)
     return 0;
 }
 
+/*
+ * 职责: 把一块像素数据显示到屏幕上
+ * 调用: 只有 DisplayThread 调用 (每帧最后一步); 实际执行的是 fb.c 的 FBShowPage
+ * 数据: 本项目传进来的就是显存本身, 所以 FBShowPage 里源和目的相同, 不会发生 memcpy
+ */
 void FlushPixelDatasToDev(PT_PixelDatas ptPixelDatas)
 {
-    /* ShowPage 对 framebuffer 来说就是把像素数据复制/写入显存 */
     g_ptDefaultDispOpr->ShowPage(ptPixelDatas);
 }
 
 
 /* 为加快显示速度, 事先在缓存(VideoMem)中构造好页面数据, 显示时再复制到设备显存 */
+/* ---------- 以下到文件末尾是 VideoMem 体系 (课程项目遗留的页面缓存): 当前没有任何代码调用, 主链路不经过 ---------- */
+
 int AllocVideoMem(int iNum)
 {
 	int i;
@@ -408,7 +432,7 @@ void ClearVideoMemRegion(PT_VideoMem ptVideoMem, PT_Layout ptLayout, unsigned in
 
 }
 
-/* 注册显示设备 */
+/* 显示层入口: 注册当前支持的显示模块 (只有 framebuffer); 由 main.c 调用 */
 int DisplayInit(void)
 {
 	int iError;

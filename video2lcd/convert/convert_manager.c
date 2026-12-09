@@ -1,18 +1,22 @@
 
+/*
+ * convert_manager.c —— 格式转换层: 用链表登记所有转换模块, 按"输入格式 -> 输出格式"帮调用方挑一个
+ * 上游: 各模块自己注册 (yuv2rgb.c / mjpeg2rgb.c / rgb2rgb.c 的 Init); 对上的调用方是 main.c 和 display_thread.c
+ * 下游: main 用 GetVideoConvertForFormats 选中的模块 -> DisplayThread 调它的 Convert
+ * 同一套"链表注册 + 函数指针"写法: video_manager.c (采集)、disp_manager.c (显示)
+ */
+
 #include <config.h>
 #include <convert_manager.h>
 #include <string.h>
 
 static PT_VideoConvert g_ptVideoConvertHead = NULL;
 
-/* 注册一个像素格式转换模块, 例如 yuv2rgb/mjpeg2rgb/rgb2rgb */
+/* 把一个转换模块挂到链表尾部; 由各模块的 Init 函数调用 */
 int RegisterVideoConvert(PT_VideoConvert ptVideoConvert)
 {
 	PT_VideoConvert ptTmp;
 
-	/* 转换模块也使用链表管理。
-	 * main.c 只按输入/输出格式查找合适模块, 不关心具体转换实现。
-	 */
 	if (!g_ptVideoConvertHead)
 	{
 		g_ptVideoConvertHead   = ptVideoConvert;
@@ -33,7 +37,7 @@ int RegisterVideoConvert(PT_VideoConvert ptVideoConvert)
 }
 
 
-/* 显示本程序已经注册的格式转换模块 */
+/* 打印已注册的转换模块名; 当前没有被调用 */
 void ShowVideoConvert(void)
 {
 	int i = 0;
@@ -46,7 +50,7 @@ void ShowVideoConvert(void)
 	}
 }
 
-/* 根据名字取出指定的格式转换模块 */
+/* 按名字查转换模块; 当前没有被调用 */
 PT_VideoConvert GetVideoConvert(char *pcName)
 {
 	PT_VideoConvert ptTmp = g_ptVideoConvertHead;
@@ -62,11 +66,15 @@ PT_VideoConvert GetVideoConvert(char *pcName)
 	return NULL;
 }
 
+/*
+ * 职责: 按"摄像头格式 -> LCD 格式"在链表里找第一个声明支持的转换模块
+ * 调用: 只有 main.c 调用 (初始化的"转换层"一步); 选中的模块经 T_DisplayContext 交给 DisplayThread
+ * 数据: 输入两个 V4L2 FourCC; 找不到返回 NULL, main 会打印两种格式后退出
+ */
 PT_VideoConvert GetVideoConvertForFormats(int iPixelFormatIn, int iPixelFormatOut)
 {
 	PT_VideoConvert ptTmp = g_ptVideoConvertHead;
 	
-    /* 使用驱动实际输入格式和 LCD 输出格式，逐个查询已注册转换模块。 */
 	while (ptTmp)
 	{
         if (ptTmp->isSupport(iPixelFormatIn, iPixelFormatOut))
@@ -79,12 +87,11 @@ PT_VideoConvert GetVideoConvertForFormats(int iPixelFormatIn, int iPixelFormatOu
 }
 
 
-/* 初始化转换子系统, 注册项目支持的格式转换模块 */
+/* 转换层入口: 依次注册全部转换模块, 由 main.c 调用; 注册顺序决定几个模块都支持时的优先级 */
 int VideoConvertInit(void)
 {
 	int iError;
 
-    /* 注册顺序会影响同一格式存在多个实现时的优先级 */
     iError = Yuv2RgbInit();
     iError |= Mjpeg2RgbInit();
     iError |= Rgb2RgbInit();

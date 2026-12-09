@@ -1,10 +1,20 @@
+/*
+ * zoom.c —— 图片缩放 (近邻取样): display_thread.c 在画面超出屏幕时调用
+ * 上游: thread/display_thread.c (它的 PrepareZoomBuf 先算好目标尺寸并分配好缓冲)
+ * 说明: 只做 bpp 相同的缩放; 函数内只 malloc 一张临时的 x 映射表并用完即 free, 输出缓冲由调用方提供
+ */
+
 #include <config.h>
 #include <pic_operation.h>
 #include <stdlib.h>
 #include <string.h>
 
 
-/* 近邻取样插值方法缩放图片, 内部会分配内存存放缩放结果, 调用方负责 free */
+/*
+ * 职责: 把原图按近邻取样缩放到 ptZoomPic 描述的尺寸
+ * 调用: 只有 DisplayThread 调用; 调用前 PrepareZoomBuf 已填好 ptZoomPic 的宽高、bpp 和缓冲区
+ * 数据: 源和目标 bpp 必须相同; 目标的每个像素直接取源图里离它最近的那个像素, 不做插值
+ */
 int PicZoom(PT_PixelDatas ptOriginPic, PT_PixelDatas ptZoomPic)
 {
     unsigned long dwDstWidth = ptZoomPic->iWidth;

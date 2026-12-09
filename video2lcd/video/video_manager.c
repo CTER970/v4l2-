@@ -1,18 +1,22 @@
 
+/*
+ * video_manager.c —— 视频输入管理层: 用链表登记所有视频设备模块, 对上只暴露函数指针, 不暴露具体实现
+ * 上游: 设备模块自己注册 (当前只有 v4l2.c 的 V4l2Init); 对上的调用方是 main.c
+ * 下游: main -> VideoDeviceInit -> 链表里第一个初始化成功的模块, 即 v4l2.c 的 V4l2InitDevice
+ * 同一套"链表注册 + 函数指针"写法还有 disp_manager.c (显示) 和 convert_manager.c (格式转换)
+ */
+
 #include <config.h>
 #include <video_manager.h>
 #include <string.h>
 
 static PT_VideoOpr g_ptVideoOprHead = NULL;
 
-/* 注册一个视频输入模块, 例如 v4l2 模块 */
+/* 把一个视频设备模块挂到链表尾部; 由各模块的 Init 函数调用 */
 int RegisterVideoOpr(PT_VideoOpr ptVideoOpr)
 {
 	PT_VideoOpr ptTmp;
 
-	/* 管理器使用单链表保存所有视频模块。
-	 * main.c 不直接依赖某个具体实现, 而是通过 T_VideoOpr 的函数指针调用。
-	 */
 	if (!g_ptVideoOprHead)
 	{
 		g_ptVideoOprHead   = ptVideoOpr;
@@ -33,7 +37,7 @@ int RegisterVideoOpr(PT_VideoOpr ptVideoOpr)
 }
 
 
-/* 显示本程序已经注册的视频输入模块 */
+/* 打印已注册的视频模块名; 当前没有被调用 */
 void ShowVideoOpr(void)
 {
 	int i = 0;
@@ -46,7 +50,7 @@ void ShowVideoOpr(void)
 	}
 }
 
-/* 根据名字取出指定的视频输入模块 */
+/* 按名字查视频模块; 当前没有被调用 */
 PT_VideoOpr GetVideoOpr(char *pcName)
 {
 	PT_VideoOpr ptTmp = g_ptVideoOprHead;
@@ -62,14 +66,17 @@ PT_VideoOpr GetVideoOpr(char *pcName)
 	return NULL;
 }
 
+/*
+ * 职责: 让已注册的模块依次尝试初始化设备, 第一个成功的就用它
+ * 调用: 只有 main.c 调用 (初始化的"视频层"一步)
+ * 数据: 成功时 ptVideoDevice 被模块填好, 它的 ptOPr 指向该模块的函数表; 全部失败返回 -1
+ */
 int VideoDeviceInit(char *strDevName, PT_VideoDevice ptVideoDevice)
 {
     int iError;
 	PT_VideoOpr ptTmp = g_ptVideoOprHead;
 	
-    /* 依次尝试已注册的视频模块。
-     * 当前项目只有 v4l2, 但这种结构允许以后扩展 file/net/fake video 输入。
-     */
+    /* 当前只注册了 v4l2 一个模块; 走链表是为了以后换别的输入源时不用改 main.c */
 	while (ptTmp)
 	{
         iError = ptTmp->InitDevice(strDevName, ptVideoDevice);
@@ -82,7 +89,7 @@ int VideoDeviceInit(char *strDevName, PT_VideoDevice ptVideoDevice)
     return -1;
 }
 
-/* 初始化视频子系统, 注册当前支持的视频输入模块 */
+/* 视频层入口: 注册当前支持的视频模块 (只有 v4l2); 由 main.c 调用 */
 int VideoInit(void)
 {
 	int iError;

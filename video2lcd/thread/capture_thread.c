@@ -11,8 +11,15 @@
 #include <perf_stat.h>
 
 /*
- * ts_ms 用墙钟(gettimeofday)上送服务端做关联，保留原语义；
- * 统计窗口和延迟一律用 MonoTimeMs(CLOCK_MONOTONIC)，不受 NTP 跳变影响。
+ * capture_thread.c —— 采集线程主循环: 全链路的生产者, 唯一直接接触 V4L2 驱动 buffer 的线程
+ * 上游: video/v4l2.c 的 GetFrame (从驱动取一帧) / PutFrame (把 buffer 还给驱动)
+ * 下游: display_queue 进 display_thread.c, upload_queue 进 upload_thread.c (都经 frame_queue.c)
+ * 生命周期: 由 main.c 创建并 pthread_join; 本线程一返回, main 随即结束整个程序
+ */
+
+/*
+ * 职责: 取采集时刻的墙钟毫秒, 写进帧的 ts_ms 随上传送服务端做关联
+ * 调用: 只有 CaptureThread 每帧调一次; 本地的延迟统计不用它, 用 monotime.h 的 MonoTimeMs
  */
 static long long GetTimeMs(void)
 {
@@ -21,10 +28,17 @@ static long long GetTimeMs(void)
     if (gettimeofday(&tv, NULL) != 0)
         return -1;
 
-    /* 这里使用毫秒时间戳，既能给显示/上传链路计算延迟，也便于日志人工排查。 */
     return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
+/*
+ * 职责: 采集线程主循环——取帧、深拷贝两份、把驱动 buffer 还给驱动、分发给显示和上传队列
+ * 调用: main.c 用 pthread_create 启动. 它调用 v4l2.c 的 GetFrame/PutFrame (经 ptOPr 函数表),
+ *       app_owned_frame.c 的 Create/Destroy, 以及 frame_queue.c 的 Push/Stop
+ * 数据: 驱动 buffer 只在"取帧到归还"之间借用, 不出本循环; 两份副本在 Push 成功时归队列,
+ *       Push 失败时由本线程销毁. 另外每秒打印一行 STAT
+ * 退出: GetFrame/PutFrame 失败, 或显示队列不能再入队 (display_ret < 0) 时返回
+ */
 void *CaptureThread(void *arg)
 {
     T_CaptureContext *capture_ctx = arg;
@@ -63,6 +77,7 @@ void *CaptureThread(void *arg)
 
     while (1)
     {
+        /* 1. 取帧: 阻塞在 poll 上, 直到驱动交出一帧 (v4l2.c 的 V4l2GetFrameForStreaming) */
         t0 = MonoTimeMs();
         ret = capture_ctx->video_device->ptOPr->GetFrame(
             capture_ctx->video_device, &video_buf);
@@ -71,23 +86,22 @@ void *CaptureThread(void *arg)
         if (ret)
         {
             DBG_PRINTF("CaptureThread: GetFrame failed\n");
+            /* 本线程出错也要唤醒并结束另外两条线程 */
             FrameQueueStop(capture_ctx->display_queue);
             FrameQueueStop(capture_ctx->upload_queue);
             return NULL;
         }
 
+        /* 2. 盖戳: 帧号递增; 两个时间戳分工不同 */
         frame_id++;
         capture_frames++;
-        ts_ms = GetTimeMs();     /* 墙钟，上送服务端 */
-        mono_ts = MonoTimeMs();  /* 单调，本地延迟基准 */
+        ts_ms = GetTimeMs();     /* 墙钟, 上送服务端 */
+        mono_ts = MonoTimeMs();  /* 单调钟, 本地延迟基准 */
 
         bytes_sum += (unsigned long)video_buf.tPixelDatas.iTotalBytes;
         bytes_cnt++;
 
-        /*
-         * V4L2 的 mmap buffer 必须尽快 QBUF 归还驱动。
-         * 因此先深拷贝成应用自有帧，再让显示/上传线程异步消费。
-         */
+        /* 3. 深拷贝两份: 驱动 buffer 必须尽快归还, 所以先拷贝再 QBUF */
         t0 = MonoTimeMs();
         display_frame = AppOwnedFrameCreateFromVideoBuf(&video_buf, frame_id, ts_ms);
         upload_frame = NULL;
@@ -96,12 +110,13 @@ void *CaptureThread(void *arg)
         t1 = MonoTimeMs();
         PerfWinPush(&pw_deepcopy, t1 - t0);
 
-        /* 两份独立副本盖同一个单调采集时刻，供消费端算端到端延迟。 */
+        /* 两份副本共用同一个采集时刻 */
         if (display_frame)
             display_frame->mono_ts_ms = mono_ts;
         if (upload_frame)
             upload_frame->mono_ts_ms = mono_ts;
 
+        /* 4. 归还驱动 buffer (QBUF): 这一步之后 video_buf 里的 mmap 地址不能再访问 */
         ret = capture_ctx->video_device->ptOPr->PutFrame(
             capture_ctx->video_device, &video_buf);
         if (ret)
@@ -113,18 +128,19 @@ void *CaptureThread(void *arg)
             return NULL;
         }
 
+        /* 5. 分发: 显示副本、上传副本各进各的队列 */
         display_ret = FRAME_QUEUE_OK;
         if (display_frame)
         {
             display_ret = FrameQueuePush(capture_ctx->display_queue, display_frame);
             if (display_ret == FRAME_QUEUE_DROPPED_OLDEST)
             {
-                /* 新帧已入队，队列内部释放了最旧帧；这里只累计丢帧。 */
+                /* 新帧已入队, 队列内部释放了最旧帧; 这里只累计丢帧 */
                 display_drop++;
             }
             else if (display_ret != FRAME_QUEUE_OK)
             {
-                /* 入队失败，新帧所有权仍属于采集线程。 */
+                /* 入队失败, 新帧所有权仍属于采集线程 */
                 AppOwnedFrameDestroy(display_frame);
             }
         }
@@ -141,25 +157,22 @@ void *CaptureThread(void *arg)
             upload_ret = FrameQueuePush(capture_ctx->upload_queue, upload_frame);
             if (upload_ret == FRAME_QUEUE_DROPPED_OLDEST)
             {
-                /* 新帧已入队，队列内部释放了最旧帧。 */
+                /* 新帧已入队, 队列内部释放了最旧帧 */
                 upload_drop++;
             }
             else if (upload_ret != FRAME_QUEUE_OK)
             {
-                /* 入队失败，新帧所有权仍属于采集线程。 */
+                /* 入队失败, 新帧所有权仍属于采集线程 */
                 AppOwnedFrameDestroy(upload_frame);
             }
         }
         else if (capture_ctx->upload_queue)
         {
-            upload_drop++;
+            upload_drop++;   /* 深拷贝失败的帧也算一次上传丢帧 */
         }
 
-        /*
-         * 每 ~1s 输出一行 capture 统计。STAT 用 printf（不走 DBG_PRINTF），
-         * 保证 Release 构建下也可见。队列深度经 getter 持锁读取，安全。
-         * disp_q/up_q 格式 = 当前深度/历史最大/满时淘汰最旧帧次数。
-         */
+        /* 6. 每秒一行 STAT. 用 printf 而不是 DBG_PRINTF, 关掉调试打印后仍然可见.
+         * disp_q / up_q = 当前深度/历史最大/满队淘汰次数; drop 后面的 (+n) 是本秒增量 */
         now_ms = MonoTimeMs();
         if (last_stats_ms >= 0 && now_ms - last_stats_ms >= 1000)
         {
@@ -190,7 +203,7 @@ void *CaptureThread(void *arg)
             last_stats_ms = now_ms;
         }
 
-        /* DROPPED_OLDEST 仍是入队成功；只有负值表示显示队列不可继续。 */
+        /* DROPPED_OLDEST 仍是入队成功; 只有负值表示显示队列不可继续 */
         if (display_ret < 0)
             break;
     }

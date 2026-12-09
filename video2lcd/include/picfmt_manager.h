@@ -2,6 +2,11 @@
 #ifndef _PIC_MANAGER_H
 #define _PIC_MANAGER_H
 
+/*
+ * picfmt_manager.h —— 课程项目遗留的"图片文件解析"接口, 本项目没有用到:
+ *                     没有任何文件包含它, 它包含的 page_manager.h / file.h 在仓库里也不存在. 不要包含它
+ */
+
 #include <config.h>
 #include <pic_operation.h>
 #include <page_manager.h>

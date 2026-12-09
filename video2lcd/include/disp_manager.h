@@ -1,3 +1,9 @@
+/*
+ * disp_manager.h —— 显示层的接口: T_DispOpr (显示设备模块的函数表) 和 VideoMem 体系 (未使用)
+ * 使用方: main.c (DisplayInit / SelectAndInitDefaultDispDev / GetVideoBufForDisplay), display_thread.c (FlushPixelDatasToDev),
+ *       video/v4l2.c (GetDispResolution); 设备模块的实现在 display/fb.c
+ */
+
 #ifndef _DISP_MANAGER_H
 #define _DISP_MANAGER_H
 
@@ -45,31 +51,32 @@ typedef struct DispOpr {
 	int iBpp;                /* framebuffer 每个像素占多少 bit */
 	int iLineWidth;          /* framebuffer 一行占多少字节 */
 	unsigned char *pucDispMem;   /* mmap 后的显存地址 */
-	int (*DeviceInit)(void);     /* 设备初始化函数 */
-	int (*ShowPixel)(int iPenX, int iPenY, unsigned int dwColor);    /* 把指定座标的象素设为某颜色 */
-	int (*CleanScreen)(unsigned int dwBackColor);                    /* 清屏为某颜色 */
-	int (*ShowPage)(PT_PixelDatas ptPixelDatas);                         /* 显示一页,数据源自ptVideoMem */
+	int (*DeviceInit)(void);     /* 打开设备; 分辨率、bpp、显存地址填进本结构体上面几个字段 */
+	int (*ShowPixel)(int iPenX, int iPenY, unsigned int dwColor);    /* 设置一个像素; 当前没有被调用 */
+	int (*CleanScreen)(unsigned int dwBackColor);                    /* 清屏为某颜色; 只在初始化时调一次 */
+	int (*ShowPage)(PT_PixelDatas ptPixelDatas);                         /* 把一页像素数据显示到屏幕; 每帧调一次 */
 	struct DispOpr *ptNext;      /* 链表 */
 }T_DispOpr, *PT_DispOpr;
 
-/* 注册"显示模块", 把支持的显示设备操作函数放入链表 */
+/* 把一个显示设备模块挂进链表 */
 int RegisterDispOpr(PT_DispOpr ptDispOpr);
 
-/* 显示本程序能支持的"显示模块" */
+/* 打印已注册的显示模块名 (未使用) */
 void ShowDispOpr(void);
 
-/* 注册显示设备 */
+/* 显示层入口: 注册当前支持的显示模块 (只有 framebuffer) */
 int DisplayInit(void);
 
-/* 根据名字取出指定的"显示模块", 调用它的初始化函数并清屏 */
+/* 按名字选定默认显示设备, 初始化它并清屏 */
 void SelectAndInitDefaultDispDev(char *name);
 
-/* 返回由 SelectAndInitDefaultDispDev 选定的默认显示模块 */
+/* 返回默认显示模块 (未使用) */
 PT_DispOpr GetDefaultDispDev(void);
 
-/* 获得所使用显示设备的分辨率和BPP */
+/* 读默认显示设备的分辨率和每像素位数 */
 int GetDispResolution(int *piXres, int *piYres, int *piBpp);
 
+/* ---- 以下是 VideoMem 体系 (课程项目遗留的页面缓存), 当前没有被调用 ---- */
 /* 分配 VideoMem: 为加快显示速度, 先在缓存中构造好页面数据, 显示时再复制到显存 */
 int AllocVideoMem(int iNum);
 
@@ -88,15 +95,15 @@ void ClearVideoMem(PT_VideoMem ptVideoMem, unsigned int dwColor);
 /* 把 VideoMem 中由 ptLayout 指定的矩形区域清为某颜色 */
 void ClearVideoMemRegion(PT_VideoMem ptVideoMem, PT_Layout ptLayout, unsigned int dwColor);
 
-/* 注册"framebuffer 显示设备" */
+/* 注册 framebuffer 模块 (实现在 display/fb.c) */
 int FBInit(void);
 
-/* 将默认显示设备的 framebuffer 包装成 T_VideoBuf, 便于和视频帧统一处理 */
+/* 把整块 framebuffer 显存包装成 T_VideoBuf; aucPixelDatas 直接指向显存 */
 int GetVideoBufForDisplay(PT_VideoBuf ptFrameBuf);
-/* 将一块 PixelDatas 的内容显示到默认显示设备 */
+/* 把一块像素数据显示到屏幕 (每帧最后一步) */
 void FlushPixelDatasToDev(PT_PixelDatas ptPixelDatas);
 
 
-/* 查询 framebuffer 参数, 用于 --query 模式的辅助输出 */
+/* 单独打开 framebuffer 打印分辨率和 bpp; 当前没有被调用 */
 int FbPrintInfo(void);
 #endif /* _DISP_MANAGER_H */

@@ -4,13 +4,12 @@
 #include <string.h>
 
 /*
- * 滑动窗口性能采样：保留最近 PERF_WIN 个样本，支持 avg / P95 / min / max。
- *
- * 用于端到端延迟、各环节耗时等"分布型"指标——只报平均值会被偶发毛刺抹平，
- * P95/min/max 才能反映尾部延迟（实时系统里卡顿的真正来源）。
- *
- * 窗口小（64），插入排序足够，避免引入复杂依赖。
+ * perf_stat.h —— 性能统计窗口: 保留最近 PERF_WIN (=64) 个采样, 算 avg / P95 / min / max
+ * 使用方: 三个线程 (thread/ 下的 capture / display / upload) 各自持有若干 T_PerfWin, 每个环节 Push 一次耗时, 每秒 Stats 一次写进 STAT 行
+ * 为什么看 P95: 只报平均值会被偶发毛刺抹平, 尾部延迟才是卡顿的来源
+ * 实现: 窗口只有 64 个样本, 用插入排序就够, 不引入额外依赖
  */
+
 #define PERF_WIN 64
 
 typedef struct {
@@ -19,12 +18,14 @@ typedef struct {
     long long samples[PERF_WIN]; /* 环形样本缓冲 */
 } T_PerfWin;
 
+/* 清空窗口 */
 static inline void PerfWinInit(T_PerfWin *w)
 {
     w->count = 0;
     w->idx = 0;
 }
 
+/* 压入一个样本 (毫秒); 写满后覆盖最旧的 */
 static inline void PerfWinPush(T_PerfWin *w, long long v)
 {
     w->samples[w->idx] = v;
@@ -33,11 +34,7 @@ static inline void PerfWinPush(T_PerfWin *w, long long v)
         w->count++;
 }
 
-/*
- * 一次性算出 avg / p95 / min / max。任意输出指针可为 NULL。
- * 空窗口所有输出为 -1（哨兵值，表示"本窗口无样本"，STAT 里显示 -1ms，
- * 避免把"没数据"误读成"延迟极佳的 0ms"）。
- */
+/* 一次算出 avg / p95 / min / max, 不想看的指针传 NULL. 空窗口全部输出 -1: 表示"没有样本", 免得被误读成延迟 0ms */
 static inline void PerfWinStats(const T_PerfWin *w,
                                 long long *avg,
                                 long long *p95,
@@ -62,7 +59,6 @@ static inline void PerfWinStats(const T_PerfWin *w,
         sum += w->samples[i];
     if (avg) *avg = sum / w->count;
 
-    /* 插入排序（窗口 <= 64，简单可靠，无外部依赖）。 */
     memcpy(tmp, w->samples, sizeof(long long) * w->count);
     for (i = 1; i < w->count; i++)
     {

@@ -8,12 +8,12 @@
 #include <unistd.h>
 #include <stdio.h>
 
-/* 调试辅助工具:
- * 通过 UDP 给 netprint 服务端发送控制命令, 或进入 show 模式接收远端打印。
- * 它不是 video2lcd 主采集链路的一部分。
+/*
+ * netprint_client.c —— 调试辅助工具 (有自己的 main, 不在 Makefile 里, 不属于 video2lcd 主链路):
+ *                      通过 UDP 给 netprint 服务端发控制命令, 或进入 show 模式接收远端打印
  */
 
-#define SERVER_PORT 5678
+#define SERVER_PORT 5678   /* netprint 服务端端口 */
 
 
 /* 用法: ./netprint_client <server_ip> <命令>, 命令可为 dbglevel=<0-9> / stdout=0|1 / netprint=0|1 / show */

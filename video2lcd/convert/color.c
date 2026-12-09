@@ -75,6 +75,7 @@ B_FROMYU(unsigned char y, unsigned char u)
 return CLIP((y) + LutBu[(u)]);
 }
 
+/* 预生成 YUV/RGB 互查表, 把浮点系数运算变成查表加速 (第三方 GspcaGui 代码) */
 void initLut(void)
 {
 	int i;
@@ -117,6 +118,7 @@ void initLut(void)
 }
 
 
+/* 释放 initLut 分配的全部查表内存 */
 void freeLut(void){
 	free(LutYr);
 	free(LutYg);

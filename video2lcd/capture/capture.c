@@ -1,7 +1,16 @@
+/*
+ * capture.c —— 落盘: 把一帧的原始字节原样写进文件. 只被 thread/upload_thread.c 调用
+ * 注意: 函数名叫 SaveFrameAsJpeg, 但不做任何编码——只有 MJPG 帧写出来的才是合法 JPEG 文件
+ */
+
 #include <stdio.h>
 #include "capture.h"
 
-/* 按原始帧数据直接落盘: MJPG 时即为标准 JPEG; YUYV/RGB565 时不做编码, 仅文件名后缀为 .jpg */
+/*
+ * 职责: 把 ptVideoBuf 里的原始字节一个不改地写进 strFilePath
+ * 调用: 只有 UploadThread 调用 (每帧一次, 都写同一个路径), 写完再交给 upload.c 发送
+ * 数据: 写入字节数不等于 iTotalBytes, 或关闭文件失败, 都返回 -1
+ */
 int SaveFrameAsJpeg(PT_VideoBuf ptVideoBuf, const char *strFilePath)
 {
     FILE *fp;
