@@ -3,6 +3,13 @@
 .claude/
 # AGENTS.md is a private notes file; this repo is public
 AGENTS.md
+# Local-only notes and planning docs (not part of the public project)
+.zcode/
+.workbuddy/
+通用方法论导出/
+video2lcd/开发实战/
+video2lcd/推流升级任务书.md
+video2lcd/推流升级计划.md
 .vscode/
 desktop.ini
 
